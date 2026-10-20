@@ -31,6 +31,7 @@
 
 #include "onekvm_sg2002_cryptodma.h"
 #include "onekvm_ghash_ipc.h"
+#include "onekvm_crypto_primitives.h"
 
 #define ONEKVM_OFFLOAD_NAME "onekvm-crypto-offload"
 #define ONEKVM_OFFLOAD_ABI_VERSION 1
@@ -51,12 +52,12 @@ MODULE_PARM_DESC(rtos_ghash_timeout_ms,
 		 "C906L GHASH IPC timeout in milliseconds");
 
 static bool offload_use_rtos_ghash = false;
-module_param_named(rtos_ghash, offload_use_rtos_ghash, bool, 0644);
+module_param_named(rtos_ghash, offload_use_rtos_ghash, bool, 0444);
 MODULE_PARM_DESC(rtos_ghash,
 		 "Use C906L GHASH IPC (Y) or Linux ghash-sg2002-cryptodma (N)");
 
 static bool offload_ctr_chain = false;
-module_param_named(ctr_chain, offload_ctr_chain, bool, 0644);
+module_param_named(ctr_chain, offload_ctr_chain, bool, 0444);
 MODULE_PARM_DESC(ctr_chain,
 		 "Chain CryptoDMA CTR descriptors (one WR_INT poll per batch)");
 
@@ -134,6 +135,9 @@ struct onekvm_offload_context {
 	u8 hash_subkey[AES_BLOCK_SIZE];
 	unsigned int key_len;
 	unsigned int rtos_verify_remaining;
+	u32 primitive;
+	u32 primitive_key_size;
+	u8 primitive_key[64];
 };
 
 static bool onekvm_offload_ranges_overlap(unsigned long first,
@@ -153,6 +157,8 @@ static atomic64_t offload_crypto_ns = ATOMIC64_INIT(0);
 static atomic64_t offload_batch_calls = ATOMIC64_INIT(0);
 static atomic64_t offload_batch_packets = ATOMIC64_INIT(0);
 static atomic64_t offload_batch_unique_pages = ATOMIC64_INIT(0);
+static atomic64_t offload_ctr_calls = ATOMIC64_INIT(0);
+static atomic64_t offload_hmac_sha1_calls = ATOMIC64_INIT(0);
 static atomic64_t offload_rtos_ghash_batches = ATOMIC64_INIT(0);
 static atomic64_t offload_rtos_ghash_packets = ATOMIC64_INIT(0);
 static atomic64_t offload_rtos_ghash_bytes = ATOMIC64_INIT(0);
@@ -632,6 +638,8 @@ static int onekvm_offload_set_key(struct onekvm_offload_context *context,
 	memcpy(context->key, config.key, config.key_len);
 	memcpy(context->hash_subkey, hash_subkey, sizeof(hash_subkey));
 	context->key_len = config.key_len;
+	context->primitive = 0;
+	memzero_explicit(context->primitive_key, sizeof(context->primitive_key));
 	context->rtos_verify_remaining = ONEKVM_OFFLOAD_RTOS_VERIFY_PACKETS;
 	ghash_driver = crypto_tfm_alg_driver_name(crypto_shash_tfm(ghash));
 	mutex_lock(&offload_driver_name_lock);
@@ -1117,6 +1125,100 @@ complete:
 	return error;
 }
 
+static int onekvm_primitive_set_key(struct onekvm_offload_context *context,
+                                    void __user *argument)
+{
+    struct onekvm_crypto_primitive_key config;
+    int error = -EINVAL;
+
+    if (copy_from_user(&config, argument, sizeof(config))) {
+        error = -EFAULT;
+        goto out;
+    }
+    if (config.version != 1 || config.reserved ||
+        (config.algorithm != ONEKVM_CRYPTO_PRIMITIVE_CTR &&
+         config.algorithm != ONEKVM_CRYPTO_PRIMITIVE_HMAC_SHA1))
+        goto out;
+    if (config.algorithm == ONEKVM_CRYPTO_PRIMITIVE_CTR &&
+        config.key_size != 16 && config.key_size != 24 && config.key_size != 32)
+        goto out;
+    if (config.key_size > sizeof(config.key))
+        goto out;
+    onekvm_offload_free_crypto(context);
+    memzero_explicit(context->primitive_key, sizeof(context->primitive_key));
+    memcpy(context->primitive_key, config.key, config.key_size);
+    context->primitive_key_size = config.key_size;
+    context->primitive = config.algorithm;
+    error = 0;
+out:
+    memzero_explicit(&config, sizeof(config));
+    return error;
+}
+
+static int onekvm_primitive_run(struct onekvm_offload_context *context,
+                                void __user *argument)
+{
+    struct onekvm_crypto_primitive_request request;
+    struct scatterlist data;
+    u8 digest[20] = { 0 };
+    u8 *buffer = context->batch_data;
+    unsigned int output, i;
+    int error;
+
+    if (copy_from_user(&request, argument, sizeof(request)))
+        return -EFAULT;
+    if (request.version != 1 || request.flags ||
+        request.size > ONEKVM_OFFLOAD_MAX_INPUT ||
+        (request.size && !request.src) || !request.dst)
+        return -EINVAL;
+    if (!context->primitive)
+        return -ENOKEY;
+    output = context->primitive == ONEKVM_CRYPTO_PRIMITIVE_CTR ? request.size : 20;
+    if (request.capacity < output)
+        return -ENOSPC;
+    if (request.size && copy_from_user(buffer + 64,
+            (void __user *)(uintptr_t)request.src, request.size)) {
+        error = -EFAULT;
+        goto clear_buffer;
+    }
+    if (context->primitive == ONEKVM_CRYPTO_PRIMITIVE_CTR) {
+        unsigned int aligned = ALIGN(request.size, AES_BLOCK_SIZE);
+
+        if (aligned > request.size)
+            memset(buffer + 64 + request.size, 0, aligned - request.size);
+        sg_init_one(&data, buffer + 64, aligned);
+        error = cvitek_spacc_aes_ctr_encrypt_sg(&data, &data, request.size,
+                    context->primitive_key, context->primitive_key_size, request.iv);
+        if (!error && output && copy_to_user((void __user *)(uintptr_t)request.dst,
+                                             buffer + 64, output))
+            error = -EFAULT;
+        atomic64_inc(&offload_ctr_calls);
+    } else {
+        /* HMAC-SHA1: both complete SHA-1 digests run on SPACC. Keys up to
+         * one block are sufficient for SRTP's 20-byte authentication key. */
+        memset(buffer, 0x36, 64);
+        for (i = 0; i < context->primitive_key_size; i++)
+            buffer[i] ^= context->primitive_key[i];
+        error = cvitek_spacc_sha1_digest(buffer, request.size + 64, digest);
+        if (!error) {
+            memset(buffer, 0x5c, 64);
+            for (i = 0; i < context->primitive_key_size; i++)
+                buffer[i] ^= context->primitive_key[i];
+            memcpy(buffer + 64, digest, sizeof(digest));
+            error = cvitek_spacc_sha1_digest(buffer, 64 + sizeof(digest), digest);
+        }
+        if (!error && copy_to_user((void __user *)(uintptr_t)request.dst,
+                                   digest, sizeof(digest)))
+            error = -EFAULT;
+        atomic64_inc(&offload_hmac_sha1_calls);
+    }
+clear_buffer:
+    memzero_explicit(buffer, max_t(unsigned int, 84,
+                                 ALIGN(request.size + 64, AES_BLOCK_SIZE)));
+    memzero_explicit(digest, sizeof(digest));
+    return error;
+}
+
 static long onekvm_offload_ioctl(struct file *file, unsigned int command,
 				 unsigned long argument)
 {
@@ -1126,6 +1228,26 @@ static long onekvm_offload_ioctl(struct file *file, unsigned int command,
 
 	mutex_lock(&context->lock);
 	switch (command) {
+    case ONEKVM_CRYPTO_GET_CAPS: {
+        u32 caps = ONEKVM_CRYPTO_CAP_CTR | ONEKVM_CRYPTO_CAP_HMAC_SHA1;
+        /* Policies are immutable for this module load: cached provider
+         * capabilities remain valid for every keyed session. */
+        if (cvitek_spacc_concurrent_h265_ready() &&
+            !offload_use_rtos_ghash && !offload_ctr_chain)
+            caps |= ONEKVM_CRYPTO_CAP_H265_SAFE;
+        result = copy_to_user(argument_user, &caps, sizeof(caps)) ? -EFAULT : 0;
+        break;
+    }
+    case ONEKVM_CRYPTO_PRIMITIVE_SET_KEY:
+        result = onekvm_primitive_set_key(context, argument_user);
+        break;
+    case ONEKVM_CRYPTO_PRIMITIVE_RUN:
+        result = onekvm_primitive_run(context, argument_user);
+        if (result) {
+            atomic64_inc(&offload_tx_errors);
+            atomic_set(&offload_last_error, result);
+        }
+        break;
 	case ONEKVM_OFFLOAD_SET_KEY:
 		result = onekvm_offload_set_key(context, argument_user);
 		break;
@@ -1196,6 +1318,7 @@ static int onekvm_offload_release(struct inode *inode, struct file *file)
 	kfree(context->batch_data);
 	kfree(context->input);
 	mutex_unlock(&context->lock);
+	memzero_explicit(context, sizeof(*context));
 	kfree(context);
 	file->private_data = NULL;
 	return 0;
@@ -1216,7 +1339,7 @@ static struct miscdevice onekvm_offload_device = {
 	.minor = MISC_DYNAMIC_MINOR,
 	.name = ONEKVM_OFFLOAD_NAME,
 	.fops = &onekvm_offload_file_operations,
-	.mode = 0600,
+	.mode = 0660,
 };
 
 static ssize_t tx_packets_show(struct device *device,
@@ -1285,6 +1408,19 @@ static ssize_t batch_unique_pages_show(struct device *device,
 }
 static DEVICE_ATTR_RO(batch_unique_pages);
 
+static ssize_t ctr_calls_show(struct device *device,
+                              struct device_attribute *attribute, char *buffer)
+{
+    return scnprintf(buffer, PAGE_SIZE, "%lld\n", atomic64_read(&offload_ctr_calls));
+}
+static DEVICE_ATTR_RO(ctr_calls);
+static ssize_t hmac_sha1_calls_show(struct device *device,
+                                    struct device_attribute *attribute, char *buffer)
+{
+    return scnprintf(buffer, PAGE_SIZE, "%lld\n", atomic64_read(&offload_hmac_sha1_calls));
+}
+static DEVICE_ATTR_RO(hmac_sha1_calls);
+
 static ssize_t rtos_ghash_ready_show(struct device *device,
 				     struct device_attribute *attribute,
 				     char *buffer)
@@ -1329,6 +1465,8 @@ static struct attribute *onekvm_offload_attrs[] = {
 	&dev_attr_tx_errors.attr,
 	&dev_attr_last_error.attr,
 	&dev_attr_crypto_ns.attr,
+	&dev_attr_ctr_calls.attr,
+	&dev_attr_hmac_sha1_calls.attr,
 	&dev_attr_batch_calls.attr,
 	&dev_attr_batch_packets.attr,
 	&dev_attr_batch_unique_pages.attr,
@@ -1455,6 +1593,10 @@ static int __init onekvm_offload_init(void)
 
 	if (!cvitek_spacc_kernel_api_ready())
 		return -ENODEV;
+	/* The disabled RTOS path must not claim its mailbox IRQ, clear shared
+	 * mailbox contexts, or allocate/publish shared-memory payloads. */
+	if (!offload_use_rtos_ghash)
+		goto register_device;
 	onekvm_offload_mbox_init();
 	/* Headers stay uncached so C906L sees READY. Ciphertext lives in
 	 * GFP_DMA; SPACC already knows that path, and C906L GHASHes via
@@ -1495,6 +1637,7 @@ static int __init onekvm_offload_init(void)
 			pr_info("OneKVM crypto offload: C906L GHASH unavailable, using Linux fallback\n");
 		}
 	}
+register_device:
 	error = misc_register(&onekvm_offload_device);
 	if (error) {
 		onekvm_offload_ghash_unmap();

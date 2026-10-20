@@ -19,6 +19,26 @@ userspace ioctl ABI (`/dev/onekvm-crypto-offload`) is the same across trees.
 When the C906L GHASH shared memory at `0x8FFE0000` is ready, batch tags can
 be computed there, with Linux GHASH as fallback.
 
+## Concurrent H.265 on 6.18
+
+On SG2002, in-place CryptoDMA reads/writes can hard-lock the machine during
+continuous H.265 encoding. Lower request rates, coherent memory alone and PIO
+command publication do not eliminate the fault. The kernel CTR API uses distinct
+coherent input/output buffers, retaining caller-visible in-place semantics; the
+physical-address entry point also uses this staging path. SHA-1 shares the
+engine lock, and both HMAC-SHA1 digests execute through CryptoDMA.
+
+`cvitek_spacc_concurrent_h265_ready()` accepts only the validated, immutable
+profile: coherent buffers, read burst 16, write burst 6 and 1 microsecond polling.
+The offload module additionally requires `ctr_chain=0` and `rtos_ghash=0` before
+advertising `ONEKVM_CRYPTO_CAP_H265_SAFE`. GCM then uses hardware CTR with Linux
+GHASH. Algorithm support alone does not establish concurrency safety. Extensions
+use Core's shared-memory crypto service, which checks this capability.
+
+Buffer isolation passed same-boot positive/negative controls and a negative
+control matching its additional clearing work. These isolate the in-place DMA
+path; the chip's internal bus deadlock state has not been directly observed.
+
 ## Build
 
 The build produces:
