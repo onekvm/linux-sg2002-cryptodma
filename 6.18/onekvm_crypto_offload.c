@@ -138,6 +138,7 @@ struct onekvm_offload_context {
 	u32 primitive;
 	u32 primitive_key_size;
 	u8 primitive_key[64];
+    struct onekvm_crypto_cm_request *cm_requests;
 };
 
 static bool onekvm_offload_ranges_overlap(unsigned long first,
@@ -1137,13 +1138,26 @@ static int onekvm_primitive_set_key(struct onekvm_offload_context *context,
     }
     if (config.version != 1 || config.reserved ||
         (config.algorithm != ONEKVM_CRYPTO_PRIMITIVE_CTR &&
-         config.algorithm != ONEKVM_CRYPTO_PRIMITIVE_HMAC_SHA1))
+         config.algorithm != ONEKVM_CRYPTO_PRIMITIVE_HMAC_SHA1 &&
+         config.algorithm != ONEKVM_CRYPTO_PRIMITIVE_AES_CM))
         goto out;
     if (config.algorithm == ONEKVM_CRYPTO_PRIMITIVE_CTR &&
         config.key_size != 16 && config.key_size != 24 && config.key_size != 32)
         goto out;
     if (config.key_size > sizeof(config.key))
         goto out;
+    if (config.algorithm == ONEKVM_CRYPTO_PRIMITIVE_AES_CM) {
+        if (config.key_size != 36)
+            goto out;
+        if (!context->cm_requests) {
+            context->cm_requests = kcalloc(ONEKVM_OFFLOAD_MAX_BATCH,
+                                          sizeof(*context->cm_requests), GFP_KERNEL);
+            if (!context->cm_requests) {
+                error = -ENOMEM;
+                goto out;
+            }
+        }
+    }
     onekvm_offload_free_crypto(context);
     memzero_explicit(context->primitive_key, sizeof(context->primitive_key));
     memcpy(context->primitive_key, config.key, config.key_size);
@@ -1171,7 +1185,7 @@ static int onekvm_primitive_run(struct onekvm_offload_context *context,
         request.size > ONEKVM_OFFLOAD_MAX_INPUT ||
         (request.size && !request.src) || !request.dst)
         return -EINVAL;
-    if (!context->primitive)
+    if (!context->primitive || context->primitive == ONEKVM_CRYPTO_PRIMITIVE_AES_CM)
         return -ENOKEY;
     output = context->primitive == ONEKVM_CRYPTO_PRIMITIVE_CTR ? request.size : 20;
     if (request.capacity < output)
@@ -1219,6 +1233,116 @@ clear_buffer:
     return error;
 }
 
+/* One user/kernel round trip for a frame. CryptoDMA jobs remain serial and
+ * use the established separate coherent input/output staging in cvitek-spacc. */
+static int onekvm_cm_batch(struct onekvm_offload_context *context, void __user *argument)
+{
+    struct onekvm_crypto_cm_batch batch;
+    struct onekvm_crypto_cm_request *requests = context->cm_requests;
+    u8 *buffer = context->batch_data;
+    u8 *outer = context->input;
+    u8 digest[20] = { 0 };
+    unsigned int index, i;
+    int error = 0;
+
+    static_assert(sizeof(struct onekvm_crypto_cm_request) == 64);
+    static_assert(sizeof(struct onekvm_crypto_cm_batch) == 24);
+    if (copy_from_user(&batch, argument, sizeof(batch)))
+        return -EFAULT;
+    if (batch.version != 1 || batch.flags || !batch.count ||
+        batch.count > ONEKVM_OFFLOAD_MAX_BATCH || !batch.requests)
+        return -EINVAL;
+    if (context->primitive != ONEKVM_CRYPTO_PRIMITIVE_AES_CM || !requests)
+        return -ENOKEY;
+    batch.completed = 0;
+    if (copy_from_user(requests, (void __user *)(uintptr_t)batch.requests,
+                       batch.count * sizeof(*requests))) {
+        error = -EFAULT;
+        goto complete;
+    }
+    /* Validate the copied metadata for the entire batch before any output. */
+    for (index = 0; index < batch.count; index++) {
+        struct onekvm_crypto_cm_request *r = &requests[index];
+        if (r->version != 1 || r->flags || r->reserved || !r->src || !r->dst ||
+            r->size > ONEKVM_OFFLOAD_MAX_INPUT - 4 || r->header_size < 12 ||
+            r->header_size > r->size || (r->tag_size != 4 && r->tag_size != 10) ||
+            r->capacity < r->size + r->tag_size) {
+            error = -EINVAL;
+            goto complete;
+        }
+    }
+    for (index = 0; index < batch.count; index++) {
+        struct onekvm_crypto_cm_request *r = &requests[index];
+        unsigned int length = r->size - r->header_size;
+        struct scatterlist data;
+
+        /* Preserve the original primitives' aligned staging layout. The
+         * user destination is scratch until the complete batch succeeds. */
+        if (copy_from_user(outer, (void __user *)(uintptr_t)r->src, r->header_size) ||
+            copy_to_user((void __user *)(uintptr_t)r->dst, outer, r->header_size) ||
+            (length && copy_from_user(buffer + 64,
+                (void __user *)(uintptr_t)(r->src + r->header_size), length))) {
+            error = -EFAULT;
+            goto clear_packet;
+        }
+        if (length) {
+            unsigned int aligned = ALIGN(length, AES_BLOCK_SIZE);
+            memset(buffer + 64 + length, 0, aligned - length);
+            sg_init_one(&data, buffer + 64, aligned);
+            error = cvitek_spacc_aes_ctr_encrypt_sg(&data, &data, length,
+                                                   context->primitive_key, 16, r->iv);
+            atomic64_inc(&offload_ctr_calls);
+            if (error)
+                goto clear_packet;
+            if (copy_to_user((void __user *)(uintptr_t)(r->dst + r->header_size),
+                             buffer + 64, length)) {
+                error = -EFAULT;
+                goto clear_packet;
+            }
+        }
+        if (copy_from_user(buffer + 64, (void __user *)(uintptr_t)r->dst, r->size)) {
+            error = -EFAULT;
+            goto clear_packet;
+        }
+        put_unaligned_be32(r->roc, buffer + 64 + r->size);
+        memset(buffer, 0x36, 64);
+        memset(outer, 0x5c, 64);
+        for (i = 0; i < 20; i++) {
+            buffer[i] ^= context->primitive_key[16 + i];
+            outer[i] ^= context->primitive_key[16 + i];
+        }
+        error = cvitek_spacc_sha1_digest(buffer, 64 + r->size + 4, digest);
+        if (!error) {
+            memcpy(outer + 64, digest, sizeof(digest));
+            error = cvitek_spacc_sha1_digest(outer, 84, digest);
+        }
+        atomic64_inc(&offload_hmac_sha1_calls);
+        if (error)
+            goto clear_packet;
+        if (copy_to_user((void __user *)(uintptr_t)(r->dst + r->size),
+                         digest, r->tag_size)) {
+            error = -EFAULT;
+            goto clear_packet;
+        }
+        batch.completed++;
+        atomic64_inc(&offload_tx_packets);
+        atomic64_add(length, &offload_tx_bytes);
+clear_packet:
+        memzero_explicit(buffer, 64 + r->size + 16);
+        memzero_explicit(outer, max_t(unsigned int, 84, r->header_size));
+        memzero_explicit(digest, sizeof(digest));
+        if (error)
+            break;
+    }
+complete:
+    atomic64_inc(&offload_batch_calls);
+    atomic64_add(batch.completed, &offload_batch_packets);
+    memzero_explicit(requests, batch.count * sizeof(*requests));
+    if (copy_to_user(argument, &batch, sizeof(batch)) && !error)
+        error = -EFAULT;
+    return error;
+}
+
 static long onekvm_offload_ioctl(struct file *file, unsigned int command,
 				 unsigned long argument)
 {
@@ -1229,7 +1353,8 @@ static long onekvm_offload_ioctl(struct file *file, unsigned int command,
 	mutex_lock(&context->lock);
 	switch (command) {
     case ONEKVM_CRYPTO_GET_CAPS: {
-        u32 caps = ONEKVM_CRYPTO_CAP_CTR | ONEKVM_CRYPTO_CAP_HMAC_SHA1;
+        u32 caps = ONEKVM_CRYPTO_CAP_CTR | ONEKVM_CRYPTO_CAP_HMAC_SHA1 |
+                   ONEKVM_CRYPTO_CAP_AES_CM_BATCH;
         /* Policies are immutable for this module load: cached provider
          * capabilities remain valid for every keyed session. */
         if (cvitek_spacc_concurrent_h265_ready() &&
@@ -1238,6 +1363,13 @@ static long onekvm_offload_ioctl(struct file *file, unsigned int command,
         result = copy_to_user(argument_user, &caps, sizeof(caps)) ? -EFAULT : 0;
         break;
     }
+    case ONEKVM_CRYPTO_CM_BATCH:
+        result = onekvm_cm_batch(context, argument_user);
+        if (result) {
+            atomic64_inc(&offload_tx_errors);
+            atomic_set(&offload_last_error, result);
+        }
+        break;
     case ONEKVM_CRYPTO_PRIMITIVE_SET_KEY:
         result = onekvm_primitive_set_key(context, argument_user);
         break;
@@ -1314,6 +1446,7 @@ static int onekvm_offload_release(struct inode *inode, struct file *file)
 			 ONEKVM_OFFLOAD_BATCH_BUFFER_SIZE);
 	memzero_explicit(context->batch_tags,
 			 ONEKVM_OFFLOAD_MAX_BATCH * AES_BLOCK_SIZE);
+    kfree_sensitive(context->cm_requests);
 	kfree(context->batch_tags);
 	kfree(context->batch_data);
 	kfree(context->input);
