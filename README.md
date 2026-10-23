@@ -19,6 +19,24 @@ userspace ioctl ABI (`/dev/onekvm-crypto-offload`) is the same across trees.
 When the C906L GHASH shared memory at `0x8FFE0000` is ready, batch tags can
 be computed there, with Linux GHASH as fallback.
 
+## Payload alignment on 6.18
+
+Single-request GCM stages the payload at `ALIGN(aad_len, AES_BLOCK_SIZE)`
+within the input buffer. Keep the authenticated AAD length unchanged: the gap
+is internal staging, not protocol padding. Common 12/20-byte RTP headers must
+not leave the payload unaligned for the SPACC SG copy and GHASH paths. The
+existing extra AES block covers the alignment gap, and clearing includes it.
+Batch staging already aligns each payload independently of its AAD length.
+
+## 6.18 AES-CM transmit batches
+
+`0xb7/0x07` completes CTR and HMAC-SHA1 in per-session kernel staging,
+authenticating the RTP header, ciphertext and big-endian ROC before one copy of
+the complete packet and tag to userspace. Ciphertext is not read back from the
+user destination. CTR staging stays AES-block aligned and SPACC retains distinct
+coherent DMA input/output buffers. Errors still report the completed prefix;
+callers may transmit output only after the entire batch succeeds.
+
 ## Concurrent H.265 on 6.18
 
 On SG2002, in-place CryptoDMA reads/writes can hard-lock the machine during

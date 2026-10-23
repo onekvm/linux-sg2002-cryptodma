@@ -18,6 +18,22 @@ AES-GCM 由本仓库的 offload 模块注册，不放进 `cvitek-spacc`。
 共享内存（`0x8FFE0000`）就绪时，batch tag 可以交给 C906L，否则回退到 Linux
 GHASH。
 
+## 6.18 载荷对齐
+
+单包 GCM 将载荷放在输入缓冲区的 `ALIGN(aad_len, AES_BLOCK_SIZE)` 偏移处。
+AAD 的认证长度保持原值，间隙只用于内部 staging，不是协议填充。常见的
+12/20 字节 RTP 头不能让载荷在 SPACC SG 复制和 GHASH 路径中失去对齐。
+现有额外一个 AES 块的分配足以容纳间隙，清零范围也覆盖间隙。
+批量路径已将各包载荷与 AAD 分开对齐。
+
+## 6.18 AES-CM 批量发送
+
+`0xb7/0x07` 在每个 session 的内核 staging 中完成 CTR 和 HMAC-SHA1，认证输入为
+RTP header、密文与大端 ROC，再一次复制包和 tag 到用户输出。密文不再先复制到
+用户态后读回认证。CTR 载荷暂存仍按 AES 块对齐，底层 SPACC 仍使用独立 coherent
+输入、输出；调用方的缓冲拼接不启用物理原地 DMA。错误仍返回完成前缀计数，调用者
+只能在整批成功后发送结果。
+
 ## 6.18 与 H.265 并发
 
 SG2002 在持续 H.265 编码时，CryptoDMA 的原地读写路径可造成整机硬锁。

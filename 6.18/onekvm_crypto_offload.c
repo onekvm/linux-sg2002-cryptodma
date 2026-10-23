@@ -831,6 +831,7 @@ static int onekvm_offload_encrypt_parameters(
 	void __user *dst_user;
 	u64 started_ns;
 	u8 counter[AES_BLOCK_SIZE];
+	unsigned int data_offset;
 	bool in_place;
 	int error;
 
@@ -849,16 +850,17 @@ static int onekvm_offload_encrypt_parameters(
 					  parameters.data_len))
 		return -EINVAL;
 
-	/* The CVITEK kernel API already copies every scatterlist into its own
-	 * contiguous DMA buffer. Pinning userspace pages here therefore adds GUP,
-	 * dirty-page and scatterlist overhead without removing a data copy. Stage
-	 * the small SRTP payload next to its AAD instead; this also keeps the hot
-	 * batch path independent of userspace page layout. */
+	/* Keep the payload AES-block aligned regardless of the RTP AAD length.
+	 * The CVITEK SG staging copy and GHASH otherwise see an unaligned payload
+	 * for common 12/20-byte headers. The input allocation includes one extra
+	 * AES block, so rounding the validated AAD length up cannot exceed it.
+	 * AAD retains its exact length; padding is only an internal buffer gap. */
+	data_offset = ALIGN(parameters.aad_len, AES_BLOCK_SIZE);
 	if (parameters.data_len &&
-	    copy_from_user(context->input + parameters.aad_len, src_user,
+	    copy_from_user(context->input + data_offset, src_user,
 			   parameters.data_len))
 		return -EFAULT;
-	sg_init_one(&ciphertext, context->input + parameters.aad_len,
+	sg_init_one(&ciphertext, context->input + data_offset,
 		    parameters.data_len);
 
 	memcpy(counter, parameters.iv, ONEKVM_OFFLOAD_GCM_IV_SIZE);
@@ -872,7 +874,7 @@ static int onekvm_offload_encrypt_parameters(
 		if (error)
 			goto clear_temporary;
 		if (copy_to_user(dst_user,
-				 context->input + parameters.aad_len,
+				 context->input + data_offset,
 				 parameters.data_len)) {
 			error = -EFAULT;
 			goto clear_temporary;
@@ -885,7 +887,7 @@ static int onekvm_offload_encrypt_parameters(
 clear_temporary:
 	memzero_explicit(counter, sizeof(counter));
 	memzero_explicit(context->input,
-			 parameters.aad_len + parameters.data_len);
+			 data_offset + parameters.data_len);
 	return error;
 }
 
@@ -1235,6 +1237,9 @@ clear_buffer:
 
 /* One user/kernel round trip for a frame. CryptoDMA jobs remain serial and
  * use the established separate coherent input/output staging in cvitek-spacc. */
+/* Keep header, ciphertext and HMAC input in kernel staging until the tag
+ * is complete. The SPACC SG API retains separate coherent DMA input/output;
+ * these caller-side staging buffers never enable physical in-place DMA. */
 static int onekvm_cm_batch(struct onekvm_offload_context *context, void __user *argument)
 {
     struct onekvm_crypto_cm_batch batch;
@@ -1275,34 +1280,24 @@ static int onekvm_cm_batch(struct onekvm_offload_context *context, void __user *
         struct onekvm_crypto_cm_request *r = &requests[index];
         unsigned int length = r->size - r->header_size;
         struct scatterlist data;
+        unsigned int payload_offset = 64 + ALIGN(r->header_size, AES_BLOCK_SIZE);
 
-        /* Preserve the original primitives' aligned staging layout. The
-         * user destination is scratch until the complete batch succeeds. */
-        if (copy_from_user(outer, (void __user *)(uintptr_t)r->src, r->header_size) ||
-            copy_to_user((void __user *)(uintptr_t)r->dst, outer, r->header_size) ||
-            (length && copy_from_user(buffer + 64,
+        if (copy_from_user(buffer + 64, (void __user *)(uintptr_t)r->src, r->header_size) ||
+            (length && copy_from_user(buffer + payload_offset,
                 (void __user *)(uintptr_t)(r->src + r->header_size), length))) {
             error = -EFAULT;
             goto clear_packet;
         }
         if (length) {
             unsigned int aligned = ALIGN(length, AES_BLOCK_SIZE);
-            memset(buffer + 64 + length, 0, aligned - length);
-            sg_init_one(&data, buffer + 64, aligned);
+            memset(buffer + payload_offset + length, 0, aligned - length);
+            sg_init_one(&data, buffer + payload_offset, aligned);
             error = cvitek_spacc_aes_ctr_encrypt_sg(&data, &data, length,
                                                    context->primitive_key, 16, r->iv);
             atomic64_inc(&offload_ctr_calls);
             if (error)
                 goto clear_packet;
-            if (copy_to_user((void __user *)(uintptr_t)(r->dst + r->header_size),
-                             buffer + 64, length)) {
-                error = -EFAULT;
-                goto clear_packet;
-            }
-        }
-        if (copy_from_user(buffer + 64, (void __user *)(uintptr_t)r->dst, r->size)) {
-            error = -EFAULT;
-            goto clear_packet;
+            memmove(buffer + 64 + r->header_size, buffer + payload_offset, length);
         }
         put_unaligned_be32(r->roc, buffer + 64 + r->size);
         memset(buffer, 0x36, 64);
@@ -1319,8 +1314,9 @@ static int onekvm_cm_batch(struct onekvm_offload_context *context, void __user *
         atomic64_inc(&offload_hmac_sha1_calls);
         if (error)
             goto clear_packet;
-        if (copy_to_user((void __user *)(uintptr_t)(r->dst + r->size),
-                         digest, r->tag_size)) {
+        memcpy(buffer + 64 + r->size, digest, r->tag_size);
+        if (copy_to_user((void __user *)(uintptr_t)r->dst,
+                         buffer + 64, r->size + r->tag_size)) {
             error = -EFAULT;
             goto clear_packet;
         }
@@ -1328,7 +1324,7 @@ static int onekvm_cm_batch(struct onekvm_offload_context *context, void __user *
         atomic64_inc(&offload_tx_packets);
         atomic64_add(length, &offload_tx_bytes);
 clear_packet:
-        memzero_explicit(buffer, 64 + r->size + 16);
+        memzero_explicit(buffer, 64 + r->size + 32);
         memzero_explicit(outer, max_t(unsigned int, 84, r->header_size));
         memzero_explicit(digest, sizeof(digest));
         if (error)
