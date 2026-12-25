@@ -22,12 +22,19 @@
 #include <linux/of.h>
 #include <linux/of_irq.h>
 #include <linux/scatterlist.h>
+#include <linux/sizes.h>
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/uaccess.h>
 #include <linux/unaligned.h>
 #include <linux/mm.h>
 #include <linux/wait.h>
+
+#if IS_ENABLED(CONFIG_TLS) && __has_include("crypto/cvitek-spacc.h")
+#include "crypto/cvitek-spacc.h"
+#include <crypto/internal/skcipher.h>
+#define ONEKVM_SPACC_KTLS
+#endif
 
 #include "onekvm_sg2002_cryptodma.h"
 #include "onekvm_ghash_ipc.h"
@@ -1588,6 +1595,174 @@ static ssize_t driver_show(struct device *device,
 }
 static DEVICE_ATTR_RO(driver);
 
+#ifdef ONEKVM_SPACC_KTLS
+/* Private CTR provider for the kernel GCM template. Never replace ctr(aes)
+ * globally. The regular synchronous implementation also covers short,
+ * non-sleepable and oversized requests, before touching any DMA buffers.
+ */
+struct onekvm_tls_ctx {
+	struct crypto_sync_skcipher *fallback;
+	u8 key[AES_MAX_KEY_SIZE];
+	unsigned int keylen;
+};
+
+static unsigned int ktls_dma_min = 65;
+module_param(ktls_dma_min, uint, 0444);
+MODULE_PARM_DESC(ktls_dma_min, "Minimum CTR bytes including the GCM tag mask for kTLS DMA");
+
+static atomic64_t ktls_dma_calls;
+static atomic64_t ktls_sw_calls;
+static atomic64_t ktls_errors;
+
+static typeof(&cvitek_spacc_aes_ctr_encrypt_tls) ktls_encrypt;
+
+static int onekvm_tls_init_tfm(struct crypto_skcipher *tfm)
+{
+	struct onekvm_tls_ctx *ctx = crypto_skcipher_ctx(tfm);
+
+	ctx->fallback = crypto_alloc_sync_skcipher("ctr(aes)", 0, 0);
+	return PTR_ERR_OR_ZERO(ctx->fallback);
+}
+
+static void onekvm_tls_exit_tfm(struct crypto_skcipher *tfm)
+{
+	struct onekvm_tls_ctx *ctx = crypto_skcipher_ctx(tfm);
+
+	crypto_free_sync_skcipher(ctx->fallback);
+	memzero_explicit(ctx, sizeof(*ctx));
+}
+
+static int onekvm_tls_setkey(struct crypto_skcipher *tfm, const u8 *key,
+			      unsigned int keylen)
+{
+	struct onekvm_tls_ctx *ctx = crypto_skcipher_ctx(tfm);
+	int err;
+
+	if (keylen != AES_KEYSIZE_128 && keylen != AES_KEYSIZE_192 &&
+	    keylen != AES_KEYSIZE_256)
+		return -EINVAL;
+	err = crypto_sync_skcipher_setkey(ctx->fallback, key, keylen);
+	if (err)
+		return err;
+	memzero_explicit(ctx->key, sizeof(ctx->key));
+	memcpy(ctx->key, key, keylen);
+	ctx->keylen = keylen;
+	return 0;
+}
+
+static int onekvm_tls_software(struct skcipher_request *req,
+			       struct onekvm_tls_ctx *ctx)
+{
+	SYNC_SKCIPHER_REQUEST_ON_STACK(subreq, ctx->fallback);
+	int err;
+
+	skcipher_request_set_callback(subreq, req->base.flags, NULL, NULL);
+	skcipher_request_set_crypt(subreq, req->src, req->dst, req->cryptlen, req->iv);
+	err = crypto_skcipher_encrypt(subreq);
+	skcipher_request_zero(subreq);
+	return err;
+}
+
+static int onekvm_tls_ctr(struct skcipher_request *req)
+{
+	struct onekvm_tls_ctx *ctx = crypto_skcipher_ctx(crypto_skcipher_reqtfm(req));
+	unsigned int len = req->cryptlen;
+	u64 low, next;
+	int err;
+
+	if (!len)
+		return 0;
+	if (!(req->base.flags & CRYPTO_TFM_REQ_MAY_SLEEP) ||
+	    len < ktls_dma_min || len > SZ_32K) {
+		atomic64_inc(&ktls_sw_calls);
+		return onekvm_tls_software(req, ctx);
+	}
+
+	err = ktls_encrypt(req->src, req->dst, len, ctx->key, ctx->keylen, req->iv);
+	if (err) {
+		/* A hardware error must reach the caller. Do not re-encrypt a
+		 * possibly modified in-place scatterlist under the same IV.
+		 */
+		atomic64_inc(&ktls_errors);
+		return err;
+	}
+	atomic64_inc(&ktls_dma_calls);
+	low = get_unaligned_be64(req->iv + 8);
+	next = low + DIV_ROUND_UP(len, AES_BLOCK_SIZE);
+	put_unaligned_be64(next, req->iv + 8);
+	if (next < low)
+		put_unaligned_be64(get_unaligned_be64(req->iv) + 1, req->iv);
+	return 0;
+}
+
+static struct skcipher_alg onekvm_tls_alg = {
+	.base = {
+		.cra_name = "ctr(onekvm)",
+		.cra_driver_name = "ctr-sg2002-tls",
+		.cra_flags = CRYPTO_ALG_KERN_DRIVER_ONLY | CRYPTO_ALG_NEED_FALLBACK,
+		.cra_priority = 300,
+		.cra_blocksize = 1,
+		.cra_ctxsize = sizeof(struct onekvm_tls_ctx),
+		.cra_module = THIS_MODULE,
+	},
+	.min_keysize = AES_MIN_KEY_SIZE,
+	.max_keysize = AES_MAX_KEY_SIZE,
+	.ivsize = AES_BLOCK_SIZE,
+	.chunksize = AES_BLOCK_SIZE,
+	.init = onekvm_tls_init_tfm,
+	.exit = onekvm_tls_exit_tfm,
+	.setkey = onekvm_tls_setkey,
+	.encrypt = onekvm_tls_ctr,
+	.decrypt = onekvm_tls_ctr,
+};
+
+static void onekvm_tls_register(void)
+{
+	int err;
+
+	if (!cvitek_spacc_concurrent_h265_ready() || offload_ctr_chain ||
+	    offload_use_rtos_ghash ||
+	    !crypto_has_shash(ONEKVM_OFFLOAD_GHASH_NAME, 0, CRYPTO_NOLOAD))
+		return;
+	/* Older SPACC modules may report the old video capability even
+	 * without explicit counters. Keep the existing ioctl ABI available.
+	 */
+	ktls_encrypt = symbol_get(cvitek_spacc_aes_ctr_encrypt_tls);
+	if (!ktls_encrypt)
+		return;
+	err = crypto_register_skcipher(&onekvm_tls_alg);
+	if (err) {
+		symbol_put(cvitek_spacc_aes_ctr_encrypt_tls);
+		ktls_encrypt = NULL;
+		pr_warn("OneKVM kTLS CTR registration failed: %d\n", err);
+	}
+}
+
+static void onekvm_tls_unregister(void)
+{
+	if (ktls_encrypt) {
+		crypto_unregister_skcipher(&onekvm_tls_alg);
+		symbol_put(cvitek_spacc_aes_ctr_encrypt_tls);
+	}
+}
+
+#define ONEKVM_KTLS_STAT_ATTR(name) \
+static ssize_t name##_show(struct device *device, \
+			    struct device_attribute *attr, char *buf) \
+{ \
+	return sysfs_emit(buf, "%lld\n", atomic64_read(&name)); \
+} \
+static DEVICE_ATTR_RO(name)
+
+ONEKVM_KTLS_STAT_ATTR(ktls_dma_calls);
+ONEKVM_KTLS_STAT_ATTR(ktls_sw_calls);
+ONEKVM_KTLS_STAT_ATTR(ktls_errors);
+#undef ONEKVM_KTLS_STAT_ATTR
+#else
+static inline void onekvm_tls_register(void) {}
+static inline void onekvm_tls_unregister(void) {}
+#endif
+
 static struct attribute *onekvm_offload_attrs[] = {
 	&dev_attr_tx_packets.attr,
 	&dev_attr_tx_bytes.attr,
@@ -1595,6 +1770,11 @@ static struct attribute *onekvm_offload_attrs[] = {
 	&dev_attr_last_error.attr,
 	&dev_attr_crypto_ns.attr,
 	&dev_attr_ctr_calls.attr,
+#ifdef ONEKVM_SPACC_KTLS
+	&dev_attr_ktls_dma_calls.attr,
+	&dev_attr_ktls_sw_calls.attr,
+	&dev_attr_ktls_errors.attr,
+#endif
 	&dev_attr_hmac_sha1_calls.attr,
 	&dev_attr_batch_calls.attr,
 	&dev_attr_batch_packets.attr,
@@ -1779,6 +1959,7 @@ register_device:
 		onekvm_offload_ghash_unmap();
 		return error;
 	}
+	onekvm_tls_register();
 	pr_info("OneKVM crypto offload ABI v%u registered\n",
 		ONEKVM_OFFLOAD_ABI_VERSION);
 	return 0;
@@ -1786,6 +1967,7 @@ register_device:
 
 static void __exit onekvm_offload_exit(void)
 {
+	onekvm_tls_unregister();
 	WRITE_ONCE(offload_rtos_ghash_enabled, false);
 	sysfs_remove_groups(&onekvm_offload_device.this_device->kobj,
 			    onekvm_offload_groups);
