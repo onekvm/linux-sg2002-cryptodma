@@ -62,20 +62,23 @@ AAD 的认证长度保持原值，间隙只用于内部 staging，不是协议�
 
 `0xb7/0x07` 在每个 session 的内核 staging 中完成 CTR 和 HMAC-SHA1，认证输入为
 RTP header、密文与大端 ROC，再一次复制包和 tag 到用户输出。密文不再先复制到
-用户态后读回认证。CTR 载荷暂存仍按 AES 块对齐，底层 SPACC 仍使用独立 coherent
-输入、输出；调用方的缓冲拼接不启用物理原地 DMA。错误仍返回完成前缀计数，调用者
+用户态后读回认证。CTR 载荷暂存仍按 AES 块对齐，底层 SPACC 仍使用独立的 DMA
+输入、输出缓冲。调用方的缓冲拼接不启用物理原地 DMA。错误仍返回完成前缀计数，调用者
 只能在整批成功后发送结果。
 
 ## 6.18 与 H.265 并发
 
 SG2002 在持续 H.265 编码时，CryptoDMA 的原地读写路径可造成整机硬锁。
 降低请求频率、使用 coherent 内存或改为 PIO 发布命令均不足以消除故障。
-内核 CTR 接口使用独立的 coherent 输入、输出缓冲；调用方仍可原地操作，
+内核 CTR 接口使用独立的 DMA 输入、输出缓冲。调用方仍可原地操作，
 物理地址入口也必须经过该 staging 路径。SHA-1 保持在同一引擎锁下执行，
 HMAC-SHA1 的内外摘要都使用 CryptoDMA。
 
-`cvitek_spacc_concurrent_h265_ready()` 仅接受已验证且加载后不可修改的配置：
-coherent 缓冲、read burst 16、write burst 6、轮询间隔 1 µs。offload 模块
+支持 kTLS 的 SPACC 驱动在 `cvitek_spacc_concurrent_h265_ready()` 中要求
+`coherent_buffers=1`、`ctr_explicit_counters=1`、`read_burst=16`、
+`write_burst=6` 和 `poll_interval_us=1`。启用 `cached_data=1` 时，
+驱动使用独立的带缓存 DMA 缓冲，在引擎锁内同步 CPU 和设备的所有权。
+原生 CTR 可能丢失 IV 的低位字，必须提交完整的计数器块。offload 模块
 还要求 `ctr_chain=0`、`rtos_ghash=0` 才上报 `ONEKVM_CRYPTO_CAP_H265_SAFE`。
 GCM 在此配置下使用硬件 CTR 与 Linux GHASH。其他配置不因支持算法就自动获得
 并发能力；扩展由 Core 的共享内存 crypto 服务检查该能力，不直接访问设备。

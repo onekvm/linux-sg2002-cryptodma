@@ -75,20 +75,24 @@ Batch staging already aligns each payload independently of its AAD length.
 authenticating the RTP header, ciphertext and big-endian ROC before one copy of
 the complete packet and tag to userspace. Ciphertext is not read back from the
 user destination. CTR staging stays AES-block aligned and SPACC retains distinct
-coherent DMA input/output buffers. Errors still report the completed prefix;
-callers may transmit output only after the entire batch succeeds.
+DMA input and output buffers. Errors still report the completed prefix.
+Callers may transmit output only after the entire batch succeeds.
 
 ## Concurrent H.265 on 6.18
 
 On SG2002, in-place CryptoDMA reads/writes can hard-lock the machine during
 continuous H.265 encoding. Lower request rates, coherent memory alone and PIO
 command publication do not eliminate the fault. The kernel CTR API uses distinct
-coherent input/output buffers, retaining caller-visible in-place semantics; the
+DMA input and output buffers, retaining caller-visible in-place semantics. The
 physical-address entry point also uses this staging path. SHA-1 shares the
 engine lock, and both HMAC-SHA1 digests execute through CryptoDMA.
 
-`cvitek_spacc_concurrent_h265_ready()` accepts only the validated, immutable
-profile: coherent buffers, read burst 16, write burst 6 and 1 microsecond polling.
+The kTLS-capable SPACC driver requires `coherent_buffers=1`,
+`ctr_explicit_counters=1`, `read_burst=16`, `write_burst=6` and
+`poll_interval_us=1` for `cvitek_spacc_concurrent_h265_ready()`.
+With `cached_data=1`, the driver uses separate cached DMA allocations
+and synchronizes CPU and device ownership under the engine lock.
+Always submit complete counter blocks. Native CTR can lose the low IV word.
 The offload module additionally requires `ctr_chain=0` and `rtos_ghash=0` before
 advertising `ONEKVM_CRYPTO_CAP_H265_SAFE`. GCM then uses hardware CTR with Linux
 GHASH. Algorithm support alone does not establish concurrency safety. Extensions
